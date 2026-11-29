@@ -5,6 +5,9 @@ function Fade.AppliesToPrefab(prefab)
 	return prefab == "aip_pig_king_train_link"
 end
 
+-- 正式模式只提供轨道类型判断，客户端观测入口随开发模式启用。
+if aipGetModConfig("dev_mode") ~= "enabled" then return Fade end
+
 -- 重置当前客户端的透明渐入观测数据，供一次测试会话独占使用。
 function Fade.ResetTelemetry(world)
 	if world == nil then return nil end

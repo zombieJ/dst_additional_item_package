@@ -383,22 +383,42 @@ local Runtime = require("aip_pig_king_train_runtime")
 local fade = require("aip_pig_king_train_fade")
 local indicator = require("aip_pig_village_indicator")
 
-Test("train fade telemetry is limited to temporary links and observes real alpha stages", function()
+Test("non-dev startup leaves train test entries unregistered", function()
+	local imports = {}
+	local globals = {
+		STRINGS = { NAMES = {}, TABS = {}, CHARACTERS = { GENERIC = { DESCRIBE = {} } } },
+		MATERIALS = {},
+		aipGetModConfig = aipGetModConfig,
+	}
+	-- 占位游戏注册接口，只检查模组的实际导入和测试入口。
+	local function Noop() end
+	local environment = {
+		GLOBAL = globals,
+		Asset = Asset,
+		GetModConfigData = aipGetModConfig,
+		AddRecipeTab = Noop,
+		AddReplicableComponent = Noop,
+		AddMinimapAtlas = Noop,
+		AddPrefabPostInit = Noop,
+		AddPlayerPostInit = Noop,
+		modimport = function(path) imports[path] = true end,
+	}
+	assert(loadfile("modmain.lua", "t", environment))()
+	for path in pairs(imports) do
+		assert(not path:match("^scripts/dev[/.]"), "imported test hook: " .. path)
+	end
+	assert(imports["scripts/hooks/aip_pig_king_train_hook"])
+	local prefabs = {}
+	for _, prefab in ipairs(environment.PrefabFiles) do prefabs[prefab] = true end
+	local testTicket = "aip_pig_king_train_test_ticket"
+	assert(prefabs.aip_train_ticket and prefabs.aip_train_ticket_fragment and not prefabs[testTicket])
+	assert(loadfile("scripts/dev/aip_pig_king_train_hook.lua", "t", { GLOBAL = globals }))()
+	assert(globals.c_aip_train_report == nil)
+	assert(assert(loadfile("scripts/prefabs/" .. testTicket .. ".lua", "t", globals))() == nil)
+	assert(next(globals.STRINGS.NAMES) == nil and next(globals.STRINGS.CHARACTERS.GENERIC.DESCRIBE) == nil)
 	assert(fade.AppliesToPrefab("aip_pig_king_train_link"))
 	assert(not fade.AppliesToPrefab("aip_glass_orbit_link"))
-	local telemetry = fade.ResetTelemetry(TheWorld)
-	local first, second = NewEntity("orbit"), NewEntity("orbit")
-	first.AnimState:SetMultColour(1, 1, 1, 0)
-	second.AnimState:SetMultColour(1, 1, 1, 0)
-	fade.ObserveTelemetry(TheWorld, { first, second }, true, false)
-	first.AnimState:SetMultColour(1, 1, 1, 0.4)
-	fade.ObserveTelemetry(TheWorld, { first, second }, false, false)
-	first.AnimState:SetMultColour(1, 1, 1, 1)
-	second.AnimState:SetMultColour(1, 1, 1, 1)
-	fade.ObserveTelemetry(TheWorld, { first, second }, false, true)
-	assert(telemetry.startCount == 1 and telemetry.completedCount == 1)
-	assert(telemetry.sawTransparent and telemetry.sawPartial and telemetry.sawStaggered
-		and telemetry.finalAlphaOne)
+	assert(fade.ResetTelemetry == nil and fade.GetTelemetry == nil and fade.ObserveTelemetry == nil)
 end)
 
 Test("pig village quest marker resolves to an existing vanilla question icon", function()
@@ -451,7 +471,7 @@ local function WorldFixture()
 end
 
 -- 创建真实矿车及观光组件，只有游戏引擎 API 使用替身。
-local function PlayerFixture(x)
+local function PlayerFixture(x, driverClass, passengerClass)
 	local player = NewEntity("wilson", x or 10, 0, { player = true })
 	player.components.health = { currenthealth = 40, IsDead = function(self) return player.dead == true or self.currenthealth <= 0 end,
 		SetCurrentHealth = function(self, value) self.currenthealth = value end,
@@ -471,8 +491,8 @@ local function PlayerFixture(x)
 	player.components.inventory = { GiveItem = function(_, item) player.refunds = (player.refunds or 0) + 1 item:Remove() end }
 	player.components.drownable = { enabled = true }
 	player.components.aipc_orbit_driver_client = { isDriving = net_bool() }
-	player.components.aipc_orbit_driver = Driver(player)
-	player.components.aipc_pig_king_train_passenger = Passenger(player)
+	player.components.aipc_orbit_driver = (driverClass or Driver)(player)
+	player.components.aipc_pig_king_train_passenger = (passengerClass or Passenger)(player)
 	return player
 end
 
@@ -838,14 +858,13 @@ Test("tour vertical controller adds slope feed-forward without teleporting the p
 	player.x, player.y = 16, (target.y + config.RIDE_CLEARANCE) / 2
 	local beforeX, beforeY, beforeZ = player.x, player.y, player.z
 	driver:OnUpdate(1 / 30)
-	local control = assert(driver.lastVerticalControl)
 	assert(player.x == beforeX and player.y == beforeY and player.z == beforeZ,
 		"driver update directly rewrote player coordinates")
-	assert(control.slope > 0 and control.feedForward > 0
-		and math.abs(control.rideY - beforeY) < 0.001
-		and control.gravityCompensation == config.RIDE_VERTICAL_GRAVITY_COMPENSATION
-		and player.motorY == control.motorY,
+	local slope = (target.y + config.RIDE_CLEARANCE) / aipDist(source:GetPosition(), target:GetPosition())
+	local expectedMotorY = slope * player.motorX + config.RIDE_VERTICAL_GRAVITY_COMPENSATION
+	assert(math.abs(player.motorY - expectedMotorY) < 0.001,
 		"slope feed-forward was not applied to the original motor vector")
+	assert(driver.lastVerticalControl == nil)
 	driver:StopDrive()
 end)
 
@@ -891,12 +910,7 @@ Test("automatic round trip, safe save position and state restoration", function(
 	assert(player.y == 0 and player.components.drownable.enabled == true)
 	assert(not player:HasTag("notarget") and not driver:isDriving() and driver.routeProvider == nil)
 	assert(not driver.useVerticalFeedForward and driver.verticalGravityCompensation == 0)
-	local diagnostics = assert(run.rideDiagnostics)
-	assert(diagnostics.samples > 0 and #diagnostics.errorBuckets == 5
-		and diagnostics.flatDirectionChanges + diagnostics.rampDirectionChanges
-		== diagnostics.directionChanges)
-	assert(diagnostics.regimes["ground-flat"].samples > 0,
-		"vertical regime diagnostics missed the ground ride")
+	assert(run.rideDiagnostics == nil and run.position == nil, "collected test telemetry in non-dev mode")
 end)
 
 Test("invalid motor velocity aborts instead of trapping the passenger", function()
@@ -1182,17 +1196,20 @@ Test("attacks, sink callbacks and displaced state do not eject the passenger", f
 	local runtime, player = Runtime(king), PlayerFixture()
 	assert(runtime:StartTrain(player, true))
 	FlushBuild()
-	local run, passenger = player._aip_train_run, player.components.aipc_pig_king_train_passenger
+	local run, driver = player._aip_train_run, player.components.aipc_orbit_driver
 	for _ = 1, 30 do StepRide(player, 1 / 30) end
 	player.y = player.y - 0.2
 	player.sg:GoToState("hit")
 	player:PushEvent("attacked", { damage = 0 })
 	player:PushEvent("onsink")
 	for _ = 1, 30 do StepRide(player, 1 / 30) end
-	assert(not run.ended and player.sg.currentstate.name == "aip_drive"
-		and math.abs(player.y - run.position.y) < 0.25)
+	assert(not run.ended and player.sg.currentstate.name == "aip_drive")
+	local source, target = driver.orbitPoint:GetPosition(), driver.nextOrbitPoint:GetPosition()
+	local progress = math.min(1, aipDist(player:GetPosition(), source) / aipDist(source, target))
+	local railY = source.y + (target.y - source.y) * progress
+	assert(math.abs(player.y - railY) < 0.25)
 	assert(player.Physics:IsActive() and math.abs(player.motorX or 0) > 0 and player.sg.tags.nointerrupt)
-	player.components.aipc_orbit_driver:DriveTo(0, 0, true)
+	driver:DriveTo(0, 0, true)
 	assert(run.ended and run.endReason == "cancelled" and player.Physics:IsActive())
 end)
 
@@ -1262,6 +1279,52 @@ aipGetModConfig = function(name) return name == "dev_mode" and "enabled" or orig
 local devTests = require("dev/aip_pig_king_train_tests")
 local devScenarios = require("dev/aip_pig_king_train_scenarios")
 local devE2E = require("dev/aip_pig_king_train_e2e")
+package.loaded.aip_pig_king_train_fade = nil
+local devFade = require("aip_pig_king_train_fade")
+
+-- 以开发配置重新载入玩家组件，离线世界只有这一组玩家采集诊断。
+local devEnvironment = setmetatable({ aipPrint = function() end }, { __index = _G })
+local DevDriver = assert(loadfile("scripts/components/aipc_orbit_driver.lua", "t", devEnvironment))()
+local DevPassenger = assert(loadfile("scripts/components/aipc_pig_king_train_passenger.lua", "t", devEnvironment))()
+
+-- 先装载矿车驱动，再由观光乘客包装同一个驱动实例。
+local function DevPlayerFixture()
+	return PlayerFixture(nil, DevDriver, DevPassenger)
+end
+
+Test("dev mode observes real fade alpha stages", function()
+	local telemetry = devFade.ResetTelemetry(TheWorld)
+	local first, second = NewEntity("orbit"), NewEntity("orbit")
+	first.AnimState:SetMultColour(1, 1, 1, 0)
+	second.AnimState:SetMultColour(1, 1, 1, 0)
+	devFade.ObserveTelemetry(TheWorld, { first, second }, true, false)
+	first.AnimState:SetMultColour(1, 1, 1, 0.4)
+	devFade.ObserveTelemetry(TheWorld, { first, second }, false, false)
+	first.AnimState:SetMultColour(1, 1, 1, 1)
+	second.AnimState:SetMultColour(1, 1, 1, 1)
+	devFade.ObserveTelemetry(TheWorld, { first, second }, false, true)
+	assert(telemetry.startCount == 1 and telemetry.completedCount == 1)
+	assert(telemetry.sawTransparent and telemetry.sawPartial and telemetry.sawStaggered
+		and telemetry.finalAlphaOne)
+end)
+
+Test("dev mode collects vertical ride diagnostics", function()
+	local king, player = WorldFixture(), DevPlayerFixture()
+	local runtime = Runtime(king)
+	assert(runtime:StartTrain(player, true))
+	local run = player._aip_train_run
+	FlushBuild()
+	assert(run.boarded)
+	for _ = 1, 60 do StepRide(player, 1 / 30) end
+	assert(player.components.aipc_orbit_driver.lastVerticalControl ~= nil)
+	local diagnostics = assert(run.rideDiagnostics)
+	assert(diagnostics.samples > 0 and #diagnostics.errorBuckets == 5
+		and diagnostics.flatDirectionChanges + diagnostics.rampDirectionChanges
+		== diagnostics.directionChanges)
+	assert(diagnostics.regimes["ground-flat"].samples > 0,
+		"vertical regime diagnostics missed the ground ride")
+	player.components.aipc_pig_king_train_passenger:Finish("test_cleanup")
+end)
 
 Test("pig village quests fill daily without same-day replacement", devScenarios.PigVillageDailyFill)
 Test("pig village delivery restores pig behavior and wraps rewards", devScenarios.PigVillageDelivery)
@@ -1344,7 +1407,7 @@ local function ExerciseDevRunner(hasKing, forceGroundFailure)
 	local king = Ents[1]
 	king.components.aipc_pig_king_train = Runtime(king)
 	if not hasKing then Ents = {} end
-	local player = PlayerFixture()
+	local player = DevPlayerFixture()
 	local staticTasks, now, paused, outputs, stepEvents = {}, 0, false, {}, {}
 	local oldGroundRatio = config.TEST_MIN_GROUND_RATIO
 	if forceGroundFailure then config.TEST_MIN_GROUND_RATIO = 1.1 end
@@ -1604,7 +1667,7 @@ Test("three-phase client probe and native pause work in the restricted mod envir
 		assert(clientHandlers.aipPigTrainTestClientProbe ~= nil)
 		assert(clientHandlers.aipPigTrainTestPause ~= nil)
 		clientHandlers.aipPigTrainTestClientProbe(7, "initial")
-		local telemetry = fade.GetTelemetry(TheWorld)
+		local telemetry = devFade.GetTelemetry(TheWorld)
 		local rideLight = SpawnPrefab("aip_pig_king_train_light")
 		rideLight.entity:SetParent(ThePlayer.entity)
 		table.insert(Ents, rideLight)

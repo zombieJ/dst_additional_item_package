@@ -1,5 +1,6 @@
 -- 新版矿车
 local language = aipGetModConfig("language")
+local devMode = aipGetModConfig("dev_mode") == "enabled"
 
 -- 文字描述
 local LANG_MAP = {
@@ -314,9 +315,11 @@ function Driver:OnUpdate(dt)
 			self.rideClearance or hackOffsetY)
 		local gravityCompensation = self.verticalGravityCompensation or 0
 		local ySpeed = (targetY - pos.y) * self.ySpeed + gravityCompensation
-		self.lastVerticalControl = { sourceY = sourcePos.y, targetY = sourcePos.y,
-			trackY = sourcePos.y, rideY = targetY, progress = 1, slope = 0,
-			feedForward = 0, gravityCompensation = gravityCompensation, motorY = ySpeed }
+		if devMode then
+			self.lastVerticalControl = { sourceY = sourcePos.y, targetY = sourcePos.y,
+				trackY = sourcePos.y, rideY = targetY, progress = 1, slope = 0,
+				feedForward = 0, gravityCompensation = gravityCompensation, motorY = ySpeed }
+		end
 		self.inst.Physics:SetMotorVel(0, ySpeed, 0)
 		return
 	end
@@ -341,7 +344,6 @@ function Driver:OnUpdate(dt)
 		self.rideClearance or hackOffsetY)
 	local targetRideY = RideHeight(targetPos.y, self.groundHeight or hackY,
 		self.rideClearance or hackOffsetY)
-	local trackY = sourcePos.y + (targetPos.y - sourcePos.y) * progress
 	local targetY = sourceRideY + (targetRideY - sourceRideY) * progress
 
 	-- 根据上下坡加减速度
@@ -366,9 +368,13 @@ function Driver:OnUpdate(dt)
 	local gravityCompensation = targetY > (self.groundHeight or hackY)
 		and (self.verticalGravityCompensation or 0) or 0
 	local ySpeed = (targetY - pos.y) * self.ySpeed + feedForward + gravityCompensation
-	self.lastVerticalControl = { sourceY = sourcePos.y, targetY = targetPos.y,
-		trackY = trackY, rideY = targetY, progress = progress, slope = slope,
-		feedForward = feedForward, gravityCompensation = gravityCompensation, motorY = ySpeed }
+	-- 纵向控制快照只供开发模式的逐帧诊断读取。
+	if devMode then
+		self.lastVerticalControl = { sourceY = sourcePos.y, targetY = targetPos.y,
+			trackY = sourcePos.y + (targetPos.y - sourcePos.y) * progress,
+			rideY = targetY, progress = progress, slope = slope,
+			feedForward = feedForward, gravityCompensation = gravityCompensation, motorY = ySpeed }
+	end
 	self.inst:ForceFacePoint(targetPos.x, 0, targetPos.z)
 	self.inst.Physics:SetMotorVel(speedX, ySpeed, 0)
 

@@ -186,7 +186,7 @@ function Passenger:UpdateTrackPosition(run, driver)
 	return RideHeight(trackY)
 end
 
--- 检查物理向量与位移进度，异常或连续停滞时立即结束运行，让测试仍能报告并暂停。
+-- 检查物理向量与位移进度，异常或连续停滞时安全结束运行。
 function Passenger:ValidateMotion(run, driver, dt)
 	local x, y, z = self.inst.Transform:GetWorldPosition()
 	local motorX, motorY, motorZ = self.inst.Physics:GetMotorVel()
@@ -200,19 +200,19 @@ function Passenger:ValidateMotion(run, driver, dt)
 		self:Finish("invalid_motion")
 		return false
 	end
-	local diagnostics = run.rideDiagnostics
-	if diagnostics.lastMotionX ~= nil then
-		local dx, dy, dz = x - diagnostics.lastMotionX, y - diagnostics.lastMotionY, z - diagnostics.lastMotionZ
+	local motion = run.motion
+	if motion.lastX ~= nil then
+		local dx, dy, dz = x - motion.lastX, y - motion.lastY, z - motion.lastZ
 		local moved = dx * dx + dy * dy + dz * dz >= config.RIDE_STALL_DISTANCE^2
-		local advanced = diagnostics.lastOrbitPoint ~= driver.orbitPoint
-		diagnostics.stallElapsed = (moved or advanced) and 0 or diagnostics.stallElapsed + dt
+		local advanced = motion.lastOrbitPoint ~= driver.orbitPoint
+		motion.stallElapsed = (moved or advanced) and 0 or motion.stallElapsed + dt
 	end
-	diagnostics.lastMotionX, diagnostics.lastMotionY, diagnostics.lastMotionZ = x, y, z
-	diagnostics.lastOrbitPoint = driver.orbitPoint
-	if diagnostics.stallElapsed >= config.RIDE_STALL_TIMEOUT then
+	motion.lastX, motion.lastY, motion.lastZ = x, y, z
+	motion.lastOrbitPoint = driver.orbitPoint
+	if motion.stallElapsed >= config.RIDE_STALL_TIMEOUT then
 		run.error = { code = "ride_stalled", detail = string.format(
 			"point=%s,pos=(%.2f,%.3f,%.2f),stall=%.1fs", tostring(run.pointIndex), x, y, z,
-			diagnostics.stallElapsed) }
+			motion.stallElapsed) }
 		Debug("ride-stalled", "run=" .. tostring(run.id), run.error.detail)
 		self:Finish("ride_stalled")
 		return false
@@ -220,7 +220,7 @@ function Passenger:ValidateMotion(run, driver, dt)
 	return true
 end
 
--- 记录连续物理移动的目标、实测高度与速度，便于识别真实坐标抖动。
+-- 开发模式记录连续物理移动的目标、实测高度与速度，便于定位坐标抖动。
 function Passenger:UpdateDiagnostics(run, driver, dt)
 	local x, actualY, z = self.inst.Transform:GetWorldPosition()
 	local expectedY = self:UpdateTrackPosition(run, driver)
@@ -317,7 +317,6 @@ function Passenger:Begin(run)
 	driver.rideClearance = config.RIDE_CLEARANCE
 	driver.verticalGravityCompensation = config.RIDE_VERTICAL_GRAVITY_COMPENSATION
 	driver.useVerticalFeedForward = true
-	run.position = { x = run.plan.station.x, y = run.plan.station.y, z = run.plan.station.z }
 	run.pointLookup = {}
 	for index, point in pairs(run.points) do run.pointLookup[point] = index end
 	run.hadNoTarget = self.inst:HasTag("notarget")
@@ -350,20 +349,24 @@ function Passenger:Begin(run)
 	driver:DriveFromPoint(aipGetAngle(firstPosition, secondPosition))
 	if driver.nextOrbitPoint ~= second then self:Finish("track_lost") return false end
 	self:RestoreDrivingState()
-	run.rideDiagnostics = { elapsed = 0, samples = 0, maxVerticalError = 0, maxVerticalStep = 0,
-		maxPositiveError = 0, minNegativeError = 0, directionChanges = 0,
-		flatDirectionChanges = 0, rampDirectionChanges = 0, stallElapsed = 0,
-		errorBuckets = { 0, 0, 0, 0, 0 }, lastPeakLogLevel = -1,
-		regimes = {
-			["ground-flat"] = { samples = 0, errorSum = 0, absoluteErrorSum = 0, maxAbsoluteError = 0 },
-			["elevated-flat"] = { samples = 0, errorSum = 0, absoluteErrorSum = 0, maxAbsoluteError = 0 },
-			["up-ramp"] = { samples = 0, errorSum = 0, absoluteErrorSum = 0, maxAbsoluteError = 0 },
-			["down-ramp"] = { samples = 0, errorSum = 0, absoluteErrorSum = 0, maxAbsoluteError = 0 },
-		} }
-	Debug("ride-begin", "run=" .. tostring(run.id), "physicsActive=" .. tostring(PhysicsActive(self.inst)),
-		"movement=original-motor", string.format("trackY=%.3f rideY=%.3f", run.position.y, RideHeight(run.position.y)),
-		string.format("verticalGain=%.1f feedForward=true gravityCompensation=%.2f clearance=%.2f",
-			driver.ySpeed, driver.verticalGravityCompensation, driver.rideClearance))
+	run.motion = { stallElapsed = 0 }
+	if devMode then
+		local stationY = run.plan.station.y
+		run.rideDiagnostics = { elapsed = 0, samples = 0, maxVerticalError = 0, maxVerticalStep = 0,
+			maxPositiveError = 0, minNegativeError = 0, directionChanges = 0,
+			flatDirectionChanges = 0, rampDirectionChanges = 0,
+			errorBuckets = { 0, 0, 0, 0, 0 }, lastPeakLogLevel = -1,
+			regimes = {
+				["ground-flat"] = { samples = 0, errorSum = 0, absoluteErrorSum = 0, maxAbsoluteError = 0 },
+				["elevated-flat"] = { samples = 0, errorSum = 0, absoluteErrorSum = 0, maxAbsoluteError = 0 },
+				["up-ramp"] = { samples = 0, errorSum = 0, absoluteErrorSum = 0, maxAbsoluteError = 0 },
+				["down-ramp"] = { samples = 0, errorSum = 0, absoluteErrorSum = 0, maxAbsoluteError = 0 },
+			} }
+		Debug("ride-begin", "run=" .. tostring(run.id), "physicsActive=" .. tostring(PhysicsActive(self.inst)),
+			"movement=original-motor", string.format("trackY=%.3f rideY=%.3f", stationY, RideHeight(stationY)),
+			string.format("verticalGain=%.1f feedForward=true gravityCompensation=%.2f clearance=%.2f",
+				driver.ySpeed, driver.verticalGravityCompensation, driver.rideClearance))
+	end
 	self.active:set(true)
 	if not TheNet:IsDedicated() then OnTourDirty(self.inst) end
 	self.inst:StartUpdatingComponent(self)
@@ -413,7 +416,7 @@ function Passenger:Advance(dt)
 		return
 	end
 	if not self:ValidateMotion(run, driver, dt) then return end
-	self:UpdateDiagnostics(run, driver, dt)
+	if run.rideDiagnostics ~= nil then self:UpdateDiagnostics(run, driver, dt) end
 end
 
 -- 解除驾驶并恢复原有状态，再通知运行管理器回村和清理，防止重复结束。
