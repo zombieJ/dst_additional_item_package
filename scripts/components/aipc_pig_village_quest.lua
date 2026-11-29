@@ -92,15 +92,17 @@ local function CreateItemStack(source, prefab, count)
 end
 
 -- 把现有物品交给玩家，背包放不下时抛到来源位置。
-local function GiveItemToPlayer(player, item, source)
+local function GiveItemToPlayer(player, item, source, trackReward)
 	if item == nil or not item:IsValid() then
 		return
 	end
 
 	local shouldMergeFragments = item.prefab == "aip_train_ticket_fragment"
 	local sourcePos = source ~= nil and source:GetPosition() or nil
-	if player ~= nil and player:IsValid() and player.components.inventory ~= nil then
-		player.components.inventory:GiveItem(item, nil, sourcePos)
+	local slot = trackReward ~= nil and trackReward(item, player) or nil
+	if player ~= nil and player:IsValid() and player.components.inventory ~= nil
+		and (trackReward == nil or slot ~= nil) then
+		player.components.inventory:GiveItem(item, slot, sourcePos)
 		if shouldMergeFragments and aipMergeTrainTicketFragments ~= nil then
 			aipMergeTrainTicketFragments(player)
 		end
@@ -110,7 +112,7 @@ local function GiveItemToPlayer(player, item, source)
 end
 
 -- 把任务奖励和超量物资装入一次性的冬季盛宴礼物。
-local function GiveRewardGift(player, source, contents)
+local function GiveRewardGift(player, source, contents, trackReward)
 	local items = {}
 	for _, content in ipairs(contents) do
 		local item = CreateItemStack(source, content.prefab, content.count)
@@ -121,19 +123,20 @@ local function GiveRewardGift(player, source, contents)
 
 	local gift = aipSpawnPrefab(source, "gift")
 	if gift ~= nil and gift.components.unwrappable ~= nil and #items > 0 then
+		if trackReward ~= nil then trackReward(gift) end
 		gift.components.unwrappable:WrapItems(items, player)
 		for _, item in ipairs(items) do
 			item:Remove()
 		end
 		aipFlingItem(gift)
-		return
+		return gift
 	end
 
 	if gift ~= nil then
 		gift:Remove()
 	end
 	for _, item in ipairs(items) do
-		GiveItemToPlayer(player, item, source)
+		GiveItemToPlayer(player, item, source, trackReward)
 	end
 end
 
@@ -204,8 +207,10 @@ function PigVillageQuest:AttachResident(pig)
 	trader:SetAcceptStacks()
 	trader.deleteitemonaccept = true
 	trader.acceptnontradable = true
-	trader:SetAcceptTest(function(_, item)
-		return self:IsActive() and item ~= nil and item.prefab == self.taskPrefab
+	trader:SetAcceptTest(function(_, item, giver)
+		return self:IsActive() and item ~= nil and item.prefab == self.taskPrefab and
+			(not questConfig.IS_DEV_MODE or self._aipTrainTestTrack == nil or
+				(giver == self._aipTrainTestDoer and item._aipTrainTestTrack == self._aipTrainTestTrack))
 	end)
 	trader:SetOnAccept(function(_, giver, _, count)
 		self:AcceptDelivery(pig, giver, count or 1)
@@ -358,11 +363,13 @@ function PigVillageQuest:CompleteQuest(pig, giver, extraCount)
 			count = extraCount,
 		})
 	end
-	GiveRewardGift(giver, pig or self.inst, giftContents)
+	local gift = GiveRewardGift(giver, pig or self.inst, giftContents,
+		questConfig.IS_DEV_MODE and self._aipTrainTestTrack or nil)
 
 	self.inst:PushEvent("aip_pig_village_quest_completed", {
 		player = giver,
 		pig = pig,
+		gift = gift,
 		task_prefab = taskPrefab,
 		required_count = requiredCount,
 	})

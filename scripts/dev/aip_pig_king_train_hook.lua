@@ -4,10 +4,16 @@ local PCall, Assert = _G.pcall, _G.assert
 
 table.insert(PrefabFiles, "aip_pig_king_train_test_ticket")
 local tests = _G.require("dev/aip_pig_king_train_tests")
+local e2e = _G.require("dev/aip_pig_king_train_e2e")
 local driverCamera = _G.require("aip_driver_camera")
 local fade = _G.require("aip_pig_king_train_fade")
 local indicator = _G.require("aip_pig_village_indicator")
 local config = _G.require("configurations/aip_pig_king_train")
+
+-- 原版拆包会在生成的物品上发出来源事件；只在主分片模拟端跟踪。
+AddPrefabPostInitAny(function(inst)
+	if _G.TheWorld ~= nil and _G.TheWorld.ismastersim then e2e.WatchUnwrappedItem(inst) end
+end)
 
 -- 分批报告同步给使用测试券的客户端，玩家可在本地控制台和日志中查看。
 AddClientModRPCHandler(modname, "aipPigTrainTestReport", function(chunk)

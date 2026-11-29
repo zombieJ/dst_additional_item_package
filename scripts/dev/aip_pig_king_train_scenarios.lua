@@ -199,6 +199,7 @@ end
 -- 验证猪人任务接管、部分交付、超量返还、奖励礼物和原逻辑恢复。
 function Scenarios.PigVillageDelivery()
 	local oldSpawn, oldFling, oldPickReward = aipSpawnPrefab, aipFlingItem, questConfig.PickReward
+	local oldDevMode = questConfig.IS_DEV_MODE
 	local oldGrassName = STRINGS.NAMES.CUTGRASS
 	local ok, err = pcall(function()
 		STRINGS.NAMES.CUTGRASS = "草"
@@ -270,13 +271,23 @@ function Scenarios.PigVillageDelivery()
 			end
 			return item
 		end
-		aipFlingItem = function(item) flung = item end
+		aipFlingItem = function(item)
+			assert(item.persists == false, "测试礼物落地前没有禁用存档")
+			flung = item
+		end
 		questConfig.PickReward = function() return { prefab = "goldnugget", count = 1 } end
 		local giver = {}
+		questConfig.IS_DEV_MODE = true
+		quest._aipTrainTestTrack = function(item) item.persists = false end
+		quest._aipTrainTestDoer = giver
+		assert(not trader.test(pig, { prefab = "cutgrass" }, giver)
+			and trader.test(pig, { prefab = "cutgrass", _aipTrainTestTrack = quest._aipTrainTestTrack }, giver),
+			"临时委托接收了普通物资或拒绝了本轮物资")
 		quest:AcceptDelivery(pig, giver, 2)
 		assert(not quest:IsActive() and eventData ~= nil and eventData.player == giver,
 			"任务完成状态或事件错误")
-		assert(flung ~= nil and flung.prefab == "gift" and wrapped ~= nil and #wrapped == 3,
+		assert(flung ~= nil and eventData.gift == flung and flung.prefab == "gift"
+			and wrapped ~= nil and #wrapped == 3,
 			"奖励没有封入单个礼物")
 		local contents = {}
 		for _, content in ipairs(wrapped) do contents[content.prefab] = content.count end
@@ -290,6 +301,7 @@ function Scenarios.PigVillageDelivery()
 			"完成后没有恢复原版检查文本")
 	end)
 	aipSpawnPrefab, aipFlingItem, questConfig.PickReward = oldSpawn, oldFling, oldPickReward
+	questConfig.IS_DEV_MODE = oldDevMode
 	STRINGS.NAMES.CUTGRASS = oldGrassName
 	assert(ok, err)
 end

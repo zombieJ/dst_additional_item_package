@@ -40,7 +40,10 @@ local function SaveClock(session)
 	assert(clock ~= nil and type(clock.OnSave) == "function" and type(clock.OnLoad) == "function",
 		"世界时钟组件不可用")
 	session.clock = clock
-	session.clockSnapshot = assert(clock:OnSave(), "无法保存当前世界时间")
+	session.readClock = clock.OnSave
+	session.clockSnapshot = assert(session.readClock(clock), "无法保存当前世界时间")
+	-- 测试期间发生的世界存档继续记录原有时钟，测试断言则读取实时状态。
+	clock.OnSave = function() return session.clockSnapshot end
 	return clock
 end
 
@@ -50,7 +53,7 @@ local function BeginDay(session)
 	TheWorld:PushEvent("ms_setclocksegs", { day = 16, dusk = 0, night = 0 })
 	TheWorld:PushEvent("ms_setphase", "day")
 	session.forcedPhase = "day"
-	local current = clock:OnSave()
+	local current = session.readClock(clock)
 	assert(current ~= nil and current.phase == "day", "服务端时钟未接受白天阶段")
 end
 
@@ -60,7 +63,7 @@ local function BeginNight(session)
 	TheWorld:PushEvent("ms_setclocksegs", { day = 0, dusk = 0, night = 16 })
 	TheWorld:PushEvent("ms_setphase", "night")
 	session.forcedPhase = "night"
-	local current = clock:OnSave()
+	local current = session.readClock(clock)
 	assert(current ~= nil and current.phase == "night", "服务端时钟未接受夜晚阶段")
 end
 
@@ -76,6 +79,7 @@ end
 local function RestoreClock(session)
 	if session.clockSnapshot == nil or session.clock == nil then return true end
 	local snapshot = session.clockSnapshot
+	session.clock.OnSave = session.readClock
 	session.clockSnapshot = nil
 	session.clock:OnLoad(snapshot)
 	if session.clock.LongUpdate ~= nil then session.clock:LongUpdate(0) end
@@ -127,8 +131,14 @@ local function Cleanup(session, endReason)
 	session.finished = true
 	for _, task in ipairs(session.tasks) do task:Cancel() end
 	local cleanupError = nil
-	if session.run ~= nil and not session.run.ended then
-		local ok, err = pcall(session.manager.EndRun, session.manager, session.run,
+	local run = session.run
+	local pending = session.doer._aip_train_run
+	if run == nil and pending ~= nil and session.e2e ~= nil
+		and pending.trackRefund == session.e2e.track then
+		run = pending
+	end
+	if run ~= nil and not run.ended then
+		local ok, err = pcall(session.manager.EndRun, session.manager, run,
 			endReason or "test_finished")
 		if not ok then
 			cleanupError = Line(err)
@@ -671,7 +681,7 @@ end
 
 -- 有界等待网络时钟脏数据更新到 TheWorld.state，避免在 ms_setphase 同帧误判。
 local function WaitForNight(session, name, attempt)
-	local current = session.clock ~= nil and session.clock:OnSave() or nil
+	local current = session.clock ~= nil and session.readClock(session.clock) or nil
 	if current ~= nil and current.phase == "night"
 		and TheWorld.state ~= nil and TheWorld.state.isnight == true then
 		CompleteNightSetup(session, name, true, "night")
@@ -725,7 +735,7 @@ end
 
 -- 有界等待白天网络状态，避免猪人在时钟复制完成前重新回屋。
 local function WaitForDay(session, king, attempt)
-	local current = session.clock ~= nil and session.clock:OnSave() or nil
+	local current = session.clock ~= nil and session.readClock(session.clock) or nil
 	if current ~= nil and current.phase == "day"
 		and TheWorld.state ~= nil and TheWorld.state.isday == true then
 		StartE2ERunner(session, king)

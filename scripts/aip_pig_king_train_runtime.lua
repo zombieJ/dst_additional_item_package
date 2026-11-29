@@ -78,12 +78,14 @@ local function Say(doer, message)
 end
 
 -- 只为真实消费的体验券返还一次，背包放不下时由物品栏组件放到总站。
-local function Refund(doer, point)
+local function Refund(doer, point, trackRefund)
 	local ticket = SpawnPrefab("aip_train_ticket")
 	if ticket == nil then return false end
+	local slot = trackRefund ~= nil and trackRefund(ticket, doer) or nil
 	ticket.Transform:SetPosition(point.x, 0, point.z)
-	if doer ~= nil and doer:IsValid() and doer.components.inventory ~= nil then
-		doer.components.inventory:GiveItem(ticket, nil, Vector3(point.x, 0, point.z))
+	if doer ~= nil and doer:IsValid() and doer.components.inventory ~= nil
+		and (trackRefund == nil or slot ~= nil) then
+		doer.components.inventory:GiveItem(ticket, slot, Vector3(point.x, 0, point.z))
 	end
 	return true
 end
@@ -126,15 +128,15 @@ local PigKingTrain = Class(function(self, inst, testDependencies)
 	-- 交易时物品已由原版移除；下一帧才上车，避免交付动作的收尾状态打断。
 	self.inst:ListenForEvent("trade", function(_, data)
 		if data ~= nil and data.giver ~= nil and data.item ~= nil and data.item.prefab == "aip_train_ticket" then
-			self:StartTrain(data.giver, true)
+			self:StartTrain(data.giver, true, devMode and data.item._aipTrainTestTrack or nil)
 		end
 	end)
 end)
 
 -- 统一记录准备失败并返券，调试调用未付券时不会凭空获得物品。
-function PigKingTrain:Fail(doer, routeError, paid)
+function PigKingTrain:Fail(doer, routeError, paid, trackRefund)
 	self.lastRouteError = routeError
-	local refunded = paid and Refund(doer, self.inst:GetPosition()) or false
+	local refunded = paid and Refund(doer, self.inst:GetPosition(), trackRefund) or false
 	Say(doer, paid and config.LANG.FAILED or config.LANG.BUSY)
 	self.inst:PushEvent("aip_pig_king_train_route_failed", { doer = doer, error = routeError })
 	Debug("failed", "player=" .. PlayerLabel(doer),
@@ -257,7 +259,7 @@ function PigKingTrain:EndRun(run, reason)
 	if not run.boarded and run.paid then
 		run.paid = false
 		Debug("refund", "run=" .. tostring(run.id), "player=" .. PlayerLabel(run.doer),
-			"success=" .. tostring(Refund(run.doer, run.origin)),
+			"success=" .. tostring(Refund(run.doer, run.origin, run.trackRefund)),
 			"point=" .. FormatPoint(run.origin))
 	end
 	if reason ~= "complete" and not run.boarded then
@@ -303,16 +305,20 @@ function PigKingTrain:BuildInitialTrack(run)
 end
 
 -- 用有限轮次生成六站闭环与安全折线，再创建独立运行记录。
-function PigKingTrain:StartTrain(doer, paid)
+function PigKingTrain:StartTrain(doer, paid, trackRefund)
+	-- 发车前的所有失败都保留原券的测试来源，方便收尾识别真实返券。
+	local function Fail(routeError)
+		return self:Fail(doer, routeError, paid, trackRefund)
+	end
 	local count = 0
 	for _ in pairs(activeRuns) do count = count + 1 end
 	Debug("start-request", "player=" .. PlayerLabel(doer), "paid=" .. tostring(paid == true),
 		"activeRuns=" .. count .. "/" .. config.MAX_ACTIVE_RUNS,
 		"king=" .. FormatPoint(self.inst:GetPosition()))
 	if not CanStart(doer) or count >= config.MAX_ACTIVE_RUNS then
-		return self:Fail(doer, { code = "train_busy" }, paid)
+		return Fail({ code = "train_busy" })
 	end
-	if TheWorld:HasTag("cave") then return self:Fail(doer, { code = "unsupported_shard" }, paid) end
+	if TheWorld:HasTag("cave") then return Fail({ code = "unsupported_shard" }) end
 	local routeMap, plan, lastError
 	local excludedSpotIds = {}
 	local preferredSpotIds = {}
@@ -328,7 +334,7 @@ function PigKingTrain:StartTrain(doer, paid)
 			preferNearest = preferNearest,
 		})
 		if not routeOK then
-			return self:Fail(doer, { code = "route_generation_failed", detail = tostring(candidateRoute) }, paid)
+			return Fail({ code = "route_generation_failed", detail = tostring(candidateRoute) })
 		end
 		self.routeMap = candidateRoute
 		if candidateRoute == nil then
@@ -341,7 +347,7 @@ function PigKingTrain:StartTrain(doer, paid)
 			reference = doer:GetPosition(),
 		})
 		if not planOK then
-			return self:Fail(doer, { code = "track_plan_failed", detail = tostring(candidatePlan) }, paid)
+			return Fail({ code = "track_plan_failed", detail = tostring(candidatePlan) })
 		end
 		if candidatePlan ~= nil then
 			routeMap, plan = candidateRoute, candidatePlan
@@ -377,13 +383,14 @@ function PigKingTrain:StartTrain(doer, paid)
 	end
 	self.lastRouteError = lastError
 	if routeMap == nil or plan == nil then
-		return self:Fail(doer, lastError or { code = "track_plan_failed" }, paid)
+		return Fail(lastError or { code = "track_plan_failed" })
 	end
 	nextRunId = nextRunId + 1
 	local run = {
 		id = tostring(self.inst.GUID) .. ":" .. tostring(nextRunId), doer = doer,
 		origin = self.inst:GetPosition(), routeMap = routeMap, plan = plan,
 		entities = {}, points = {}, links = {}, paid = paid == true, boarded = false,
+		trackRefund = trackRefund,
 		events = { "onremove", "player_despawn" },
 	}
 	self.runs[run.id], activeRuns[run.id], doer._aip_train_run = run, run, run

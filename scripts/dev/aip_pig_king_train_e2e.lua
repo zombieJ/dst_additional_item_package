@@ -7,6 +7,7 @@ local FIND_INTERVAL = 0.1
 local FIND_ATTEMPTS = 40
 local KING_INTERACTION_RADII = { 2.75, 3.25, 3.75 }
 local KING_INTERACTION_ATTEMPTS = 16
+local activeUnwrap
 
 E2E.STEPS = {
 	setup = "E2E 真实白天与猪人委托场景准备",
@@ -44,11 +45,23 @@ local function Debug(ctx, ...)
 	aipPrint(LOG_PREFIX, "generation=" .. tostring(ctx.session.generation), ...)
 end
 
--- 记录测试创建的实体，失败、重启和正常收尾都统一移除。
+-- 在物品交给游戏逻辑前登记确切来源，并禁止写入世界或背包存档。
 local function TrackEntity(ctx, inst)
-	if inst ~= nil then
+	if inst ~= nil and not ctx.entities[inst] then
 		ctx.entities[inst] = true
-		inst._aip_train_e2e_generation = ctx.session.generation
+		inst.persists = false
+		inst._aipTrainTestTrack = ctx.track
+		if inst.components.inventoryitem ~= nil then inst.components.inventoryitem.canbepickedup = false end
+		local stackable = inst.components.stackable
+		if stackable ~= nil then
+			stackable.maxsize = stackable:StackSize()
+			-- 试跑中拆分测试堆时，新实体继续归本轮所有。
+			local original = stackable.ondestack
+			stackable:SetOnDeStack(function(split, source)
+				ctx.track(split)
+				if original ~= nil then original(split, source) end
+			end)
+		end
 	end
 	return inst
 end
@@ -58,79 +71,40 @@ local function IsValid(inst)
 	return inst ~= nil and inst:IsValid()
 end
 
--- 统计玩家物品栏中的指定物品，包含背包。
-local function InventoryCount(inventory, prefab)
-	local _, count = inventory:Has(prefab, 1)
-	return count or 0
-end
-
--- 把玩家原有的同名物品临时移出场景，避免测试碎片与真实存档物品合堆。
-local function StashItem(ctx, item)
-	local inventoryItem = item ~= nil and item.components.inventoryitem or nil
-	local owner = inventoryItem ~= nil and inventoryItem.owner or nil
-	local holder = owner ~= nil and (owner.components.inventory or owner.components.container) or nil
-	if holder == nil then return false end
-	local slot = inventoryItem.GetSlotNum ~= nil and inventoryItem:GetSlotNum() or nil
-	local equipSlot = nil
-	if owner.components.inventory == holder then
-		for candidateSlot, equipped in pairs(holder.equipslots) do
-			if equipped == item then equipSlot = candidateSlot break end
-		end
+-- 在测试碎片离开背包后结束隔离，重新触发可能积累的普通碎片合成。
+local function ReleaseMerge(ctx)
+	if ctx.merge == nil or not IsValid(ctx.doer) or ctx.doer._aipTrainTestMerge ~= ctx.merge then return end
+	ctx.doer._aipTrainTestMerge = nil
+	if ctx.doer._aipTrainTicketMergeTask ~= nil then
+		ctx.doer._aipTrainTicketMergeTask:Cancel()
+		ctx.doer._aipTrainTicketMergeTask = nil
 	end
-	local removed = holder:RemoveItem(item, true)
-	if removed ~= item then return false end
-	item:RemoveFromScene()
-	table.insert(ctx.stashed, { item = item, owner = owner, slot = slot, equipSlot = equipSlot })
-	return true
-end
-
--- 隔离会影响合成或本轮交付的原有物品，并保证主物品栏至少留出一个槽位。
-local function StashConflictingInventory(ctx)
 	local inventory = ctx.doer.components.inventory
-	local conflicts = {
-		aip_train_ticket_fragment = true,
-		aip_train_ticket = true,
-		cutgrass = true,
-		twigs = true,
-		rocks = true,
-	}
-	for _, item in ipairs(inventory:FindItems(function(candidate)
-		return conflicts[candidate.prefab] == true or candidate.components.closeinspector ~= nil
-	end)) do
-		assert(StashItem(ctx, item), "无法暂存冲突物品：" .. tostring(item.prefab))
+	if inventory ~= nil and inventory:Has("aip_train_ticket_fragment", #E2E.QUESTS) then
+		require("aip_pig_village_ticket").ScheduleMerge(ctx.doer)
 	end
-	for slot = 1, inventory.maxslots do
-		if inventory.itemslots[slot] == nil then return end
-	end
-	for _, item in pairs(inventory.itemslots) do
-		if item.prefab ~= "aip_pig_king_train_test_ticket" then
-			assert(StashItem(ctx, item), "无法为 E2E 物品腾出背包槽位")
-			return
-		end
-	end
-	error("背包没有可用于 E2E 物品的槽位")
 end
 
--- 恢复测试前暂存的玩家物品，原容器不可用时回退到玩家物品栏。
-local function RestoreStashedInventory(ctx)
-	for _, entry in ipairs(ctx.stashed) do
-		local item = entry.item
-		if IsValid(item) then
-			item:ReturnToScene()
-			local owner = IsValid(entry.owner) and entry.owner or ctx.doer
-			local holder = owner ~= nil and (owner.components.inventory or owner.components.container) or nil
-			if holder ~= nil then holder:GiveItem(item, entry.slot, ctx.savedPosition) end
-			if entry.equipSlot ~= nil and holder ~= nil and holder.Equip ~= nil
-				and item.components.inventoryitem.owner == owner then
-				holder:Equip(item)
-			end
-			if item.components.inventoryitem.owner == nil and IsValid(ctx.doer)
-				and ctx.doer.components.inventory ~= nil then
-				ctx.doer.components.inventory:GiveItem(item, nil, ctx.savedPosition)
-			end
-		end
+-- 只接收原版拆包事件中明确来自当前礼物的物品。
+function E2E.WatchUnwrappedItem(inst)
+	local ctx = activeUnwrap
+	if ctx == nil or inst.components.inventoryitem == nil then return end
+	local function OnUnwrappedItem(item, data)
+		if activeUnwrap ~= ctx or data == nil or data.bundle ~= ctx.gift then return end
+		TrackEntity(ctx, item)
+		if item.prefab == "aip_train_ticket_fragment" then ctx.unwrappedFragment = item end
 	end
-	ctx.stashed = {}
+	ctx.unwrapListeners[inst] = OnUnwrappedItem
+	inst:ListenForEvent("unwrappeditem", OnUnwrappedItem)
+end
+
+-- 拆包完成、超时或重启时撤销本轮的临时监听。
+local function StopUnwrapProbe(ctx)
+	if activeUnwrap == ctx then activeUnwrap = nil end
+	for inst, callback in pairs(ctx.unwrapListeners or {}) do
+		if inst:IsValid() then inst:RemoveEventCallback("unwrappeditem", callback) end
+	end
+	ctx.unwrapListeners = {}
 end
 
 -- 为场景实体选择猪王附近的安全自然地面。
@@ -244,75 +218,59 @@ local function GiftContainsFragment(gift)
 	return false
 end
 
--- 查找本轮附近刚生成且尚未登记的目标实体。
-local function FindNewEntity(ctx, prefab, center, radius, predicate)
-	local radiusSq = radius * radius
-	for _, inst in pairs(Ents) do
-		if IsValid(inst) and inst.prefab == prefab and not ctx.initialGuids[inst.GUID]
-			and not ctx.seenGuids[inst.GUID] then
-			local point = inst:GetPosition()
-			local dx, dz = point.x - center.x, point.z - center.z
-			if dx * dx + dz * dz <= radiusSq and (predicate == nil or predicate(inst)) then
-				ctx.seenGuids[inst.GUID] = true
-				return TrackEntity(ctx, inst)
-			end
-		end
-	end
-	return nil
-end
-
--- 有限等待新礼物或拆包物品进入实体表。
-local function WaitForEntity(ctx, prefab, centerFn, radius, predicate, attempt, onComplete)
-	local inst = FindNewEntity(ctx, prefab, centerFn(), radius, predicate)
-	if inst ~= nil then
+-- 有限等待正式回调报告当前动作生成的确切实体。
+local function WaitForEntity(ctx, getEntity, attempt, onComplete)
+	local inst = getEntity()
+	if IsValid(inst) then
 		onComplete(inst)
 	elseif attempt >= FIND_ATTEMPTS then
-		onComplete(nil, "等待 " .. prefab .. " 超时")
+		onComplete(nil, "等待正式回调生成物品超时")
 	else
 		ctx.hooks.later(FIND_INTERVAL, function()
-			WaitForEntity(ctx, prefab, centerFn, radius, predicate, attempt + 1, onComplete)
+			WaitForEntity(ctx, getEntity, attempt + 1, onComplete)
 		end)
 	end
 end
 
--- 拆包后登记附近所有新物品，奖励会在上车前随场景统一清除。
-local function TrackNearbyDrops(ctx)
-	local center = ctx.doer:GetPosition()
-	for _, inst in pairs(Ents) do
-		if IsValid(inst) and inst.components.inventoryitem ~= nil and not ctx.initialGuids[inst.GUID]
-			and not ctx.seenGuids[inst.GUID] then
-			local point = inst:GetPosition()
-			local dx, dz = point.x - center.x, point.z - center.z
-			if dx * dx + dz * dz <= 20 * 20 then
-				ctx.seenGuids[inst.GUID] = true
-				TrackEntity(ctx, inst)
-			end
-		end
+-- 选择空的主物品栏格，避免测试物资合入已有的普通物品堆。
+local function FindEmptySlot(inventory, reservedSlot)
+	for slot = 1, inventory.maxslots do
+		if slot ~= reservedSlot and inventory.itemslots[slot] == nil then return slot end
 	end
 end
 
--- 收尾前补登记仍在玩家物品栏中的本轮生成物，包含规划失败时正式逻辑返还的券。
-local function TrackNewInventoryItems(ctx)
-	local inventory = IsValid(ctx.doer) and ctx.doer.components.inventory or nil
-	if inventory == nil then return end
-	for _, item in ipairs(inventory:FindItems(function(candidate)
-		return not ctx.initialGuids[candidate.GUID]
-	end)) do
-		TrackEntity(ctx, item)
-	end
-end
-
--- 把测试已经找到的物品直接放入玩家物品栏，不把无关的捡取过程塞进 E2E。
+-- 把确认属于本轮的物品放进空格，维持正常入包回调。
 local function PutTestItemInInventory(ctx, item, label)
-	assert(IsValid(item) and item.components.inventoryitem ~= nil,
-		"无法放入测试物品：" .. tostring(label))
-	local prefab = item.prefab
-	local amount = item.components.stackable ~= nil and item.components.stackable:StackSize() or 1
-	local before = InventoryCount(ctx.doer.components.inventory, prefab)
-	ctx.doer.components.inventory:GiveItem(item, nil, ctx.doer:GetPosition())
-	local after = InventoryCount(ctx.doer.components.inventory, prefab)
-	assert(after >= before + amount,
-		string.format("测试物品没有进入玩家物品栏：%s，%d->%d", tostring(label), before, after))
+	assert(IsValid(item) and ctx.entities[item] and item.components.inventoryitem ~= nil,
+		"无法放入测试物品：" .. label)
+	local inventory = ctx.doer.components.inventory
+	local slot = assert(FindEmptySlot(inventory), "没有空格可放入测试物品：" .. label)
+	inventory:GiveItem(item, slot, ctx.doer:GetPosition())
+	assert(inventory.itemslots[slot] == item, "测试物品没有进入指定物品栏格：" .. label)
+	return slot
+end
+
+-- 普通拾取看到的是已满的测试堆；只有同批碎片入包时临时开放合堆空间。
+local function PutTestFragment(ctx, fragment)
+	local current = ctx.merge.fragment
+	local inventory = ctx.doer.components.inventory
+	if current == nil then
+		local slot = PutTestItemInInventory(ctx, fragment, "体验券碎片")
+		ctx.merge.fragment, ctx.fragmentSlot = fragment, slot
+		fragment.components.stackable.maxsize = fragment.components.stackable:StackSize()
+		return 1
+	end
+
+	assert(IsValid(current) and inventory.itemslots[ctx.fragmentSlot] == current,
+		"测试碎片已离开指定物品栏格")
+	local stackable = current.components.stackable
+	local expectedSize = stackable:StackSize() + 1
+	stackable.maxsize = expectedSize
+	local ok, err = pcall(inventory.GiveItem, inventory, fragment, ctx.fragmentSlot, ctx.doer:GetPosition())
+	stackable.maxsize = stackable:StackSize()
+	assert(ok, err)
+	assert(not IsValid(fragment) and stackable:StackSize() == expectedSize, "本轮测试碎片没有合堆")
+	return expectedSize
 end
 
 -- 每个真实交互前固定双方到近距离，避免测试把自动寻路误当成功能覆盖。
@@ -329,94 +287,73 @@ end
 -- 直接创建本轮委托物资并放入玩家物品栏，后续交付仍走真实 GIVE 动作。
 local function GrantQuestItem(ctx, questData)
 	local item = assert(SpawnPrefab(questData.prefab), "无法生成需求物品：" .. questData.prefab)
-	item.persists = false
 	TrackEntity(ctx, item)
-	if item.components.stackable ~= nil then item.components.stackable:SetStackSize(questData.count) end
-	ctx.doer.components.inventory:GiveItem(item, nil, ctx.doer:GetPosition())
-	assert(item:IsValid() and item.components.inventoryitem:GetGrandOwner() == ctx.doer,
-		"需求物品没有进入玩家物品栏")
+	local stackable = item.components.stackable
+	if stackable ~= nil then
+		stackable:SetStackSize(questData.count)
+		stackable.maxsize = questData.count
+	end
+	PutTestItemInInventory(ctx, item, questData.prefab)
 	return item
 end
 
 local StartQuest
 
--- 测试夹具把礼物放入背包，玩家只执行真正需要验证的拆包动作。
+-- 测试夹具只接收当前礼物的真实拆包物品，再按原版物品栏流程入包。
 local function CollectQuestReward(ctx, questIndex, gift)
 	local key = "quest" .. tostring(questIndex) .. "_reward"
 	BeginStep(ctx, key, "gift=" .. tostring(gift.GUID))
 	local prepared, prepareError = pcall(PutTestItemInInventory, ctx, gift, "委托礼物")
 	if not prepared then FailStep(ctx, key, prepareError) return end
+	ctx.unwrappedFragment = nil
+	activeUnwrap = ctx
 	RunAction(ctx, "UNWRAP_GIFT", BufferedAction(ctx.doer, nil, ACTIONS.UNWRAP, gift),
 		function(unwrapped, unwrapDetail)
 			if not unwrapped then
 				FailStep(ctx, key, "礼物拆包失败：" .. tostring(unwrapDetail))
 				return
 			end
-			ctx.hooks.later(0.5, function()
-				WaitForEntity(ctx, "aip_train_ticket_fragment",
-					function() return ctx.doer:GetPosition() end, 20, nil, 1,
-					function(fragment, findError)
-						if fragment == nil then FailStep(ctx, key, findError) return end
-						TrackNearbyDrops(ctx)
-						local inserted, insertError = pcall(
-							PutTestItemInInventory, ctx, fragment, "体验券碎片")
-						if not inserted then FailStep(ctx, key, insertError) return end
-						ctx.receivedFragments = ctx.receivedFragments + 1
-						local inventoryFragments = InventoryCount(ctx.doer.components.inventory,
-							"aip_train_ticket_fragment")
-						local mergeScheduled = ctx.doer._aipTrainTicketMergeTask ~= nil
-						if questIndex == #E2E.QUESTS and not mergeScheduled then
-							FailStep(ctx, key, "第三张碎片入包后没有安排正式合成任务")
-							return
-						end
-						PassStep(ctx, key, string.format(
-							"quest=%d,gift=%s,fragment=%s,received=%d,inventoryFragments=%d,mergeScheduled=%s,action=UNWRAP,directInventory=true",
-							questIndex, tostring(gift.GUID), tostring(fragment.GUID),
-							ctx.receivedFragments, inventoryFragments, tostring(mergeScheduled)))
-						if questIndex < #E2E.QUESTS then
-							ctx.hooks.later(0.75, function() StartQuest(ctx, questIndex + 1) end)
-						else
-							ctx.hooks.later(0.75, function()
-								local mergeKey = "merge"
-								BeginStep(ctx, mergeKey)
-								local function WaitForTicket(attempt)
-									local ticket = ctx.doer.components.inventory:FindItem(function(item)
-										return item.prefab == "aip_train_ticket"
-									end)
-									if ticket ~= nil then
-										TrackEntity(ctx, ticket)
-										ctx.ticket = ticket
-										local fragments = InventoryCount(ctx.doer.components.inventory,
-											"aip_train_ticket_fragment")
-										if fragments ~= 0 then
-											FailStep(ctx, mergeKey, "合成后仍有测试碎片：" .. fragments)
-											return
-										end
-										PassStep(ctx, mergeKey, "fragments=3,tickets=1,ticket="
-											.. tostring(ticket.GUID))
-										E2E.ReleaseFixture(ctx.session, ticket)
-										ctx.hooks.done(ticket, string.format(
-											"quests=%d,fragments=%d,tickets=1,actions=LOOKAT>GIVE>UNWRAP",
-											#E2E.QUESTS, ctx.receivedFragments))
-									elseif attempt >= FIND_ATTEMPTS then
-										FailStep(ctx, mergeKey, string.format(
-											"三张碎片没有在有限时间内合成完整券；inventoryFragments=%d；mergeScheduled=%s",
-											InventoryCount(ctx.doer.components.inventory,
-												"aip_train_ticket_fragment"),
-											tostring(ctx.doer._aipTrainTicketMergeTask ~= nil)))
-									else
-										ctx.hooks.later(FIND_INTERVAL, function() WaitForTicket(attempt + 1) end)
-									end
+			WaitForEntity(ctx, function() return ctx.unwrappedFragment end, 1,
+				function(fragment, findError)
+					StopUnwrapProbe(ctx)
+					if fragment == nil then FailStep(ctx, key, findError) return end
+					local inserted, size = pcall(PutTestFragment, ctx, fragment)
+					if not inserted then FailStep(ctx, key, size) return end
+					ctx.receivedFragments = ctx.receivedFragments + 1
+					local mergeScheduled = ctx.doer._aipTrainTicketMergeTask ~= nil
+					if questIndex == #E2E.QUESTS and not mergeScheduled then
+						FailStep(ctx, key, "第三张碎片入包后没有安排正式合成任务")
+						return
+					end
+					PassStep(ctx, key, string.format(
+						"quest=%d,gift=%s,fragment=%s,received=%d,testStack=%d,mergeScheduled=%s,action=UNWRAP,directInventory=true",
+						questIndex, tostring(gift.GUID), tostring(fragment.GUID),
+						ctx.receivedFragments, size, tostring(mergeScheduled)))
+					if questIndex < #E2E.QUESTS then
+						ctx.hooks.later(0.75, function() StartQuest(ctx, questIndex + 1) end)
+					else
+						ctx.hooks.later(0.75, function()
+							BeginStep(ctx, "merge")
+							WaitForEntity(ctx, function() return ctx.ticket end, 1, function(ticket, mergeError)
+								if ticket == nil then FailStep(ctx, "merge", mergeError) return end
+								if IsValid(ctx.merge.fragment)
+									or ticket.components.inventoryitem:GetGrandOwner() ~= ctx.doer then
+									FailStep(ctx, "merge", "测试碎片未用完或合成券未入包")
+									return
 								end
-								WaitForTicket(1)
+								PassStep(ctx, "merge", "fragments=3,tickets=1,ticket=" .. tostring(ticket.GUID))
+								E2E.ReleaseFixture(ctx.session, ticket)
+								ctx.hooks.done(ticket, string.format(
+									"quests=%d,fragments=%d,tickets=1,actions=LOOKAT>GIVE>UNWRAP",
+									#E2E.QUESTS, ctx.receivedFragments))
 							end)
-						end
-					end)
-			end)
+						end)
+					end
+				end)
 		end)
 end
 
--- 通过真实 GIVE 动作完成一项猪人委托，并等待奖励礼物落地。
+-- 通过真实 GIVE 动作完成一项猪人委托，只使用该次交付事件中的礼物。
 local function DeliverQuest(ctx, questIndex, item)
 	local key = "quest" .. tostring(questIndex) .. "_trade"
 	BeginStep(ctx, key, "prefab=" .. item.prefab)
@@ -426,21 +363,21 @@ local function DeliverQuest(ctx, questIndex, item)
 	RunAction(ctx, "GIVE_QUEST_ITEM", BufferedAction(ctx.doer, ctx.pig, ACTIONS.GIVE, item),
 		function(success, detail)
 			if not success then FailStep(ctx, key, "给予动作失败：" .. tostring(detail)) return end
-			if ctx.quest:IsActive() or ctx.completedEvent == nil
-				or ctx.completedEvent.player ~= ctx.doer then
+			local event = ctx.completedEvent
+			if ctx.quest:IsActive() or event == nil or event.player ~= ctx.doer then
 				FailStep(ctx, key, "给予动作没有完成真实委托事件")
 				return
 			end
-			WaitForEntity(ctx, "gift", function() return ctx.pig:GetPosition() end, 24,
-				GiftContainsFragment, 1, function(gift, findError)
-					if gift == nil then FailStep(ctx, key, findError) return end
-					ctx.gift = gift
-					PassStep(ctx, key, string.format(
-						"quest=%d,prefab=%s,count=%d,event=true,gift=%s,action=GIVE",
-						questIndex, tostring(ctx.completedEvent.task_prefab),
-						ctx.completedEvent.required_count or 0, tostring(gift.GUID)))
-					ctx.hooks.later(0.75, function() CollectQuestReward(ctx, questIndex, gift) end)
-				end)
+			local gift = event.gift
+			if not IsValid(gift) or not ctx.entities[gift] or not GiftContainsFragment(gift) then
+				FailStep(ctx, key, "本轮委托没有生成带碎片的礼物")
+				return
+			end
+			ctx.gift = gift
+			PassStep(ctx, key, string.format(
+				"quest=%d,prefab=%s,count=%d,event=true,gift=%s,action=GIVE",
+				questIndex, tostring(event.task_prefab), event.required_count or 0, tostring(gift.GUID)))
+			ctx.hooks.later(0.75, function() CollectQuestReward(ctx, questIndex, gift) end)
 		end)
 end
 
@@ -471,7 +408,8 @@ StartQuest = function(ctx, questIndex)
 	ctx.sawExpectedSpeech = false
 	local positioned, positionError = pcall(PlaceForPigInteraction, ctx)
 	if not positioned then FailStep(ctx, key, positionError) return end
-	RunAction(ctx, "LOOKAT_PIG", BufferedAction(ctx.doer, ctx.pig, ACTIONS.LOOKAT),
+	-- 原版 LOOKAT 带物品时仍读取目标描述，并跳过已装备的近距检查道具。
+	RunAction(ctx, "LOOKAT_PIG", BufferedAction(ctx.doer, ctx.pig, ACTIONS.LOOKAT, ctx.testTicket),
 		function(_, lookDetail)
 			ctx.hooks.later(0.25, function()
 				if not ctx.sawExpectedSpeech then
@@ -488,31 +426,36 @@ end
 
 -- 创建真实猪屋和居民猪人，并把玩家直接放到交互距离内。
 local function PrepareFixture(ctx)
-	assert(ctx.doer.components.inventory ~= nil, "玩家缺少 inventory 组件")
+	local inventory = assert(ctx.doer.components.inventory, "玩家缺少 inventory 组件")
 	assert(ctx.doer.components.locomotor ~= nil, "玩家缺少 locomotor 组件")
 	assert(ctx.doer.Physics ~= nil, "玩家缺少 Physics")
 	ctx.savedPosition = ctx.doer:GetPosition()
-	for _, inst in pairs(Ents) do ctx.initialGuids[inst.GUID] = true end
-	StashConflictingInventory(ctx)
+	ctx.testTicket = assert(inventory:FindItem(function(item)
+		return item.prefab == "aip_pig_king_train_test_ticket"
+	end), "没有可用的开发测试券")
+	local firstSlot = FindEmptySlot(inventory)
+	assert(firstSlot ~= nil and FindEmptySlot(inventory, firstSlot) ~= nil,
+		"委托测试需要两个空物品栏格，现有物品保持原位")
+	ctx.doer._aipTrainTestMerge = ctx.merge
 	local stagePoint = assert(FindStagePoint(ctx.king), "猪王附近没有安全 E2E 场地")
 	ctx.stagePoint = stagePoint
 	local house = assert(SpawnPrefab("pighouse"), "无法生成 E2E 猪屋")
-	house.persists = false
-	house.Transform:SetPosition(stagePoint.x, 0, stagePoint.z)
 	ctx.house = TrackEntity(ctx, house)
+	house.Transform:SetPosition(stagePoint.x, 0, stagePoint.z)
 	local spawner = assert(house.components.spawner, "E2E 猪屋缺少 spawner 组件")
 	spawner:CancelSpawning()
 	spawner:ReleaseChild()
 	local pig = assert(spawner.child, "E2E 猪屋没有居民猪人")
 	-- 临时居民用于验证普通交易，跳过原版首帧的万圣节变种抽选。
 	pig._frankeninitialized = true
-	pig.persists = false
 	ctx.pig = TrackEntity(ctx, pig)
 	ctx.pigPoint = pig:GetPosition()
 	if pig.components.sleeper ~= nil and pig.components.sleeper:IsAsleep() then
 		pig.components.sleeper:WakeUp()
 	end
 	ctx.quest = assert(house.components.aipc_pig_village_quest, "E2E 猪屋缺少委托组件")
+	ctx.quest._aipTrainTestTrack = ctx.track
+	ctx.quest._aipTrainTestDoer = ctx.doer
 	InstallTalkProbe(ctx, pig)
 	ctx.onQuestCompleted = function(_, data) ctx.completedEvent = data end
 	house:ListenForEvent("aip_pig_village_quest_completed", ctx.onQuestCompleted)
@@ -538,16 +481,18 @@ function E2E.ReleaseFixture(session, ticket)
 	for inst in pairs(ctx.entities) do
 		if inst ~= ticket and IsValid(inst) then inst:Remove() end
 	end
+	ReleaseMerge(ctx)
 	ctx.cancelled = false
 	Debug(ctx, "fixture=released", "ticket=" .. tostring(ticket ~= nil and ticket.GUID or nil))
 end
 
--- 重启、失败和正常结束都恢复玩家物品并删除本轮 E2E 实体。
+-- 重启、失败和正常结束都只收回本轮通过确切来源登记的实体。
 function E2E.Cleanup(session)
 	local ctx = session.e2e
 	if ctx == nil or ctx.cleaned then return true end
 	ctx.cleaned = true
 	ctx.cancelled = true
+	StopUnwrapProbe(ctx)
 	ctx.actionSerial = ctx.actionSerial + 1
 	if IsValid(ctx.doer) and ctx.doer.GetBufferedAction ~= nil
 		and ctx.doer:GetBufferedAction() == ctx.activeAction then
@@ -556,14 +501,9 @@ function E2E.Cleanup(session)
 	if IsValid(ctx.doer) and ctx.doer.components.locomotor ~= nil then
 		ctx.doer.components.locomotor:Stop()
 	end
-	if IsValid(ctx.doer) and ctx.doer._aipTrainTicketMergeTask ~= nil then
-		ctx.doer._aipTrainTicketMergeTask:Cancel()
-		ctx.doer._aipTrainTicketMergeTask = nil
-	end
 	RemoveTalkProbe(ctx)
-	TrackNewInventoryItems(ctx)
 	for inst in pairs(ctx.entities) do if IsValid(inst) then inst:Remove() end end
-	RestoreStashedInventory(ctx)
+	ReleaseMerge(ctx)
 	if IsValid(ctx.doer) and ctx.savedPosition ~= nil
 		and (ctx.session.run == nil or ctx.session.run.boarded ~= true) then
 		ctx.doer.Physics:Stop()
@@ -584,13 +524,21 @@ function E2E.Start(session, king, hooks)
 		king = king,
 		hooks = hooks,
 		entities = {},
-		stashed = {},
-		initialGuids = {},
-		seenGuids = {},
+		unwrapListeners = {},
 		speeches = {},
 		receivedFragments = 0,
 		actionSerial = 0,
 	}
+	-- 合成和返券继续沿着初次登记的测试来源传播。
+	ctx.track = function(inst, recipient)
+		TrackEntity(ctx, inst)
+		local inventory = recipient == ctx.doer and recipient.components.inventory or nil
+		return inventory ~= nil and FindEmptySlot(inventory) or nil
+	end
+	ctx.merge = { onTicket = function(ticket)
+		ctx.ticket = ticket
+		return ctx.track(ticket, ctx.doer)
+	end }
 	session.e2e = ctx
 	Debug(ctx, "stage=setup", "state=start")
 	local ok, err = pcall(PrepareFixture, ctx)

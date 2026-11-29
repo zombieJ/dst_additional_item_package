@@ -1329,6 +1329,41 @@ end)
 Test("pig village quests fill daily without same-day replacement", devScenarios.PigVillageDailyFill)
 Test("pig village delivery restores pig behavior and wraps rewards", devScenarios.PigVillageDelivery)
 Test("train ticket fragments merge once per frame in groups of three", devScenarios.TrainTicketFragmentMerge)
+Test("test fragments and refunds stay separate from real inventory", function()
+	local questConfig = require("configurations/aip_pig_village_quest")
+	local ticket = require("aip_pig_village_ticket")
+	local oldDevMode, oldSpawn = questConfig.IS_DEV_MODE, aipSpawnPrefab
+	local ok, err = pcall(function()
+		questConfig.IS_DEV_MODE = true
+		local player = PlayerFixture()
+		local fragment = NewEntity("aip_train_ticket_fragment")
+		fragment.components.inventoryitem = { GetGrandOwner = function() return player end }
+		fragment.components.stackable = { StackSize = function() return 3 end }
+		local produced, received
+		player.components.inventory.GiveItem = function(_, item, slot)
+			assert(slot == 6 and not item.persists and item == produced)
+			received = item
+		end
+		player._aipTrainTestMerge = { fragment = fragment, onTicket = function(item)
+			produced, item.persists = item, false
+			return 6
+		end }
+		aipSpawnPrefab = function(_, prefab) return NewEntity(prefab) end
+		assert(ticket.MergeFragments(player) == 1 and not fragment:IsValid() and received == produced)
+		assert(ticket.MergeFragments(player) == 0)
+		produced, received = nil, nil
+		local king = WorldFixture()
+		local runtime = Runtime(king, { route = { Create = function() return nil end } })
+		assert(not runtime:StartTrain(player, true, function(item, recipient)
+			assert(recipient == player)
+			produced, item.persists = item, false
+			return 6
+		end))
+		assert(produced ~= nil and produced.prefab == "aip_train_ticket" and received == produced)
+	end)
+	questConfig.IS_DEV_MODE, aipSpawnPrefab = oldDevMode, oldSpawn
+	assert(ok, err)
+end)
 Test("ticket prefabs expose icons, stacking and stacked merge hooks", devScenarios.TrainTicketPrefabs)
 Test("paid ticket trade consumes once, preserves vanilla trades and refunds correctly", devScenarios.PaidTicketTrade)
 Test("runtime retries one failed landmark while retaining valid selections", function()
@@ -1383,21 +1418,30 @@ Test("ticket E2E restart cleanup cancels actions, merge work and temporary entit
 	player.ClearBufferedAction = function() cleared = true activeAction = nil end
 	player._aipTrainTicketMergeTask = { Cancel = function() mergeCancelled = true end }
 	local house, pig, gift = NewEntity("pighouse"), NewEntity("pigman"), NewEntity("gift")
-	local session = { run = nil }
+	local normalItem = NewEntity("goldnugget")
+	normalItem.persists = true
+	player.components.inventory = {
+		Has = function() return false end,
+		FindItems = function() return { normalItem } end,
+	}
+	local batch, session = {}, { run = nil }
+	player._aipTrainTestMerge = batch
 	session.e2e = {
 		session = session,
 		doer = player,
 		pig = pig,
 		entities = { [house] = true, [pig] = true, [gift] = true },
-		stashed = {},
+		merge = batch,
 		savedPosition = Vector3(3, 0, 7),
 		actionSerial = 4,
 		activeAction = activeAction,
 	}
 	local cleaned, detail = devE2E.Cleanup(session)
 	assert(cleaned and detail == nil and stopped and cleared and mergeCancelled)
-	assert(player._aipTrainTicketMergeTask == nil and player.x == 3 and player.z == 7)
+	assert(player._aipTrainTicketMergeTask == nil and player._aipTrainTestMerge == nil
+		and player.x == 3 and player.z == 7)
 	assert(not house:IsValid() and not pig:IsValid() and not gift:IsValid())
+	assert(normalItem:IsValid() and normalItem.persists == true)
 	assert(devE2E.Cleanup(session), "E2E cleanup was not idempotent")
 end)
 
@@ -1430,6 +1474,7 @@ local function ExerciseDevRunner(hasKing, forceGroundFailure)
 	devTests.clientProber = function(doer, sessionGeneration, phase)
 		if phase == "driving" or phase == "ended" then
 			assert(TheWorld.state.isnight == true, "client probe was not requested during night")
+			assert(TheWorld.components.clock:OnSave().phase == "day", "test clock leaked into a save")
 		end
 		assert(devTests.ClientProbeResult(doer, sessionGeneration, phase, true,
 			phase == "initial" and "night=false,camera=true,hint=false,marker=poi_question;light=false"
@@ -1651,6 +1696,7 @@ Test("three-phase client probe and native pause work in the restricted mod envir
 			AddClientModRPCHandler = function(_, name, fn) clientHandlers[name] = fn end,
 			AddModRPCHandler = function() end,
 			AddPlayerPostInit = function() end,
+			AddPrefabPostInitAny = function() end,
 			pairs = pairs,
 			ipairs = ipairs,
 			print = print,
