@@ -136,7 +136,7 @@ local function MakeQuestHouse(activePrefab, burnt)
 	return house, quest
 end
 
--- 验证首次补足三项、同日不补位、次日补位和任务类型去重。
+-- 验证每日补位、任务类型去重以及科学怪猪猪窝被跳过。
 function Scenarios.PigVillageDailyFill()
 	local oldRandomEnt, oldTableRemove, oldPickTask = aipRandomEnt, aipTableRemove, questConfig.PickTask
 	local oldWorldState = TheWorld.state
@@ -147,6 +147,12 @@ function Scenarios.PigVillageDailyFill()
 			{ nil, false }, { nil, true } }) do
 			houses[index], quests[index] = MakeQuestHouse(data[1], data[2])
 		end
+		local frankenHouse, frankenQuest = MakeQuestHouse()
+		frankenHouse.franken = true
+		local residentHouse, residentQuest = MakeQuestHouse()
+		residentHouse.components.spawner.child = { franken = true }
+		table.insert(houses, 1, frankenHouse)
+		table.insert(houses, 1, residentHouse)
 		local taskOrder = { "cutgrass", "twigs", "log", "rocks" }
 		aipRandomEnt = function(list) return list[1] end
 		aipTableRemove = function(list, value)
@@ -171,8 +177,11 @@ function Scenarios.PigVillageDailyFill()
 				activePrefabs[quest.taskPrefab] = true
 			end
 		end
-		assert(activeCount == questConfig.MAX_ACTIVE_TASKS, "首次没有补足三个任务")
+		assert(not frankenQuest:IsActive(), "科学怪猪猪窝错误获得任务")
+		assert(not residentQuest:IsActive(), "科学怪猪居民所在猪窝错误获得任务")
 		assert(not quests[5]:IsActive(), "燃烧猪窝错误获得任务")
+		assert(activeCount == questConfig.MAX_ACTIVE_TASKS, "首次没有补足三个任务")
+		assert(quests[2]:IsActive(), "没有居民的普通猪窝应继续接收任务")
 		quests[2].active = false
 		manager:FillTasks()
 		assert(not quests[2]:IsActive(), "当天完成后立即补位")

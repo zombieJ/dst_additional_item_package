@@ -504,6 +504,8 @@ local function PrepareFixture(ctx)
 	spawner:CancelSpawning()
 	spawner:ReleaseChild()
 	local pig = assert(spawner.child, "E2E 猪屋没有居民猪人")
+	-- 临时居民用于验证普通交易，跳过原版首帧的万圣节变种抽选。
+	pig._frankeninitialized = true
 	pig.persists = false
 	ctx.pig = TrackEntity(ctx, pig)
 	ctx.pigPoint = pig:GetPosition()

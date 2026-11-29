@@ -43,12 +43,15 @@ function QuestManager:IsVillageHouse(house, kingTopologyId)
 	return house:GetDistanceSqToInst(self.inst) <= questConfig.FALLBACK_VILLAGE_RADIUS ^ 2
 end
 
--- 判断猪窝当前是否适合接收一个新任务。
+-- 判断猪窝当前是否适合接收一个新任务，排除无法交易的科学怪猪猪窝。
 function QuestManager:IsEligibleHouse(house)
+	local spawner = house.components.spawner
 	if
 		house:HasTag("burnt") or
+		house.franken or
 		house.components.burnable ~= nil and house.components.burnable:IsBurning() or
-		house.components.spawner == nil or
+		spawner == nil or
+		spawner.child ~= nil and spawner.child.franken or
 		house.components.aipc_pig_village_quest == nil or
 		house.components.aipc_pig_village_quest:IsActive()
 	then
