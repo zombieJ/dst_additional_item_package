@@ -642,7 +642,7 @@ Test("safe viewpoints and closed ground-first track with limited elevation", fun
 end)
 
 Test("track streams in a bounded window instead of prebuilding the full route", function()
-	assert(config.TRACK_LOOKAHEAD >= 4, "too few upcoming segments are visible")
+	assert(config.TRACK_LOOKAHEAD >= 6, "too few upcoming segments are visible")
 	local king = WorldFixture()
 	local runtime, player = Runtime(king), PlayerFixture()
 	assert(runtime:StartTrain(player, true))
@@ -1308,6 +1308,39 @@ Test("dev mode observes real fade alpha stages", function()
 		and telemetry.finalAlphaOne)
 end)
 
+Test("retired track visuals fade from their current alpha and then disappear", function()
+	local world = NewEntity("world")
+	local telemetry = devFade.ResetTelemetry(world)
+	local first, second = NewEntity("orbit"), NewEntity("orbit")
+	first.AnimState:SetMultColour(1, 1, 1, 1)
+	second.AnimState:SetMultColour(0.5, 1, 1, 0.4)
+	local tick, cancelled
+	world.DoPeriodicTask = function(_, _, fn)
+		tick = fn
+		return { Cancel = function() cancelled = true end }
+	end
+	local oldFrames = FRAMES
+	FRAMES = 1 / 30
+	local ok, err = pcall(function()
+		devFade.Out(world, { first, second }, true)
+		assert(first:HasTag("aip_train_retiring_visual") and second:HasTag("aip_train_retiring_visual"))
+		assert(telemetry.outStarted == 1 and telemetry.outCompleted == 0)
+		tick()
+		local _, _, _, alpha = first.AnimState:GetMultColour()
+		local red, _, _, otherAlpha = second.AnimState:GetMultColour()
+		assert(first:IsValid() and second:IsValid() and alpha < 1 and alpha > 0)
+		assert(red == 0.5 and math.abs(otherAlpha - alpha * 0.4) < 0.001)
+		for _ = 1, math.ceil(config.TRACK_FADE_OUT_DURATION / FRAMES) do
+			if cancelled then break end
+			tick()
+		end
+		assert(cancelled and not first:IsValid() and not second:IsValid())
+		assert(telemetry.sawOutPartial and telemetry.finalAlphaZero and telemetry.outCompleted == 1)
+	end)
+	FRAMES = oldFrames
+	assert(ok, err)
+end)
+
 Test("dev mode collects vertical ride diagnostics", function()
 	local king, player = WorldFixture(), DevPlayerFixture()
 	local runtime = Runtime(king)
@@ -1727,6 +1760,9 @@ Test("three-phase client probe and native pause work in the restricted mod envir
 		ThePlayer.components.aipc_orbit_driver_client.isDriving:set(false)
 		hintVisible = false
 		rideLight:Remove()
+		telemetry.outCompleted = config.TRACK_LOOKAHEAD + config.TRACK_RETAIN_BEHIND + 1
+		telemetry.outStarted = telemetry.outCompleted
+		telemetry.sawOutPartial = true
 		clientHandlers.aipPigTrainTestClientProbe(7, "ended")
 		assert(#results == 3)
 		for index, phase in ipairs({ "initial", "driving", "ended" }) do

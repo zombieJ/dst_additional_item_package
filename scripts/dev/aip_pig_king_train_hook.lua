@@ -89,7 +89,7 @@ local function LightSnapshot(player)
 		tostring(enabled), radius, falloff, intensity)
 end
 
--- 读取本地驾驶网络状态、HUD 提示、轨道渐入和随身灯观测值。
+-- 读取本地驾驶、轨道淡入淡出和随身灯，并检查退场贴图是否实际移除。
 local function VisualSnapshot()
 	local player = Assert(_G.ThePlayer, "本地玩家不存在")
 	local hud = Assert(player.HUD, "本地 HUD 不存在")
@@ -101,15 +101,22 @@ local function VisualSnapshot()
 	local visible = hint:IsVisible()
 	local light, lightDetail = LightSnapshot(player)
 	local night = _G.TheWorld.state ~= nil and _G.TheWorld.state.isnight == true
+	local retiring = 0
+	for _, entity in pairs(_G.Ents or {}) do
+		if entity:IsValid() and entity:HasTag("aip_train_retiring_visual") then retiring = retiring + 1 end
+	end
 	local detail = string.format(
-		"night=%s,driving=%s,hint=%s,fade=%d/%d,transparent=%s,partial=%s,staggered=%s,alphaOne=%s;%s",
+		"night=%s,driving=%s,hint=%s,fade=%d/%d,transparent=%s,partial=%s,staggered=%s,alphaOne=%s,out=%d/%d,outPartial=%s,alphaZero=%s,retiring=%d;%s",
 		tostring(night), tostring(driving), tostring(visible), telemetry ~= nil and telemetry.startCount or 0,
 		telemetry ~= nil and telemetry.completedCount or 0,
 		tostring(telemetry ~= nil and telemetry.sawTransparent == true),
 		tostring(telemetry ~= nil and telemetry.sawPartial == true),
 		tostring(telemetry ~= nil and telemetry.sawStaggered == true),
-		tostring(telemetry ~= nil and telemetry.finalAlphaOne == true), lightDetail)
-	return driving, visible, telemetry, light, night, detail
+		tostring(telemetry ~= nil and telemetry.finalAlphaOne == true),
+		telemetry ~= nil and telemetry.outCompleted or 0, telemetry ~= nil and telemetry.outStarted or 0,
+		tostring(telemetry ~= nil and telemetry.sawOutPartial),
+		tostring(telemetry ~= nil and telemetry.finalAlphaZero), retiring, lightDetail)
+	return driving, visible, telemetry, light, night, detail, retiring
 end
 
 -- 发车前验证镜头映射、HUD 初始隐藏、普通轨道排除和猪村标记头像钩子。
@@ -134,10 +141,10 @@ local function SendProbeResult(sessionGeneration, phase, success, detail)
 		success and "true" or "false", tostring(detail))
 end
 
--- 有限轮询乘车与下车阶段，等待网络状态、HUD 和渐入动画都落到可断言状态。
+-- 有限轮询乘车与下车阶段，等待网络状态、HUD 和淡入淡出都可断言。
 local function PollVisualProbe(sessionGeneration, phase, attempt)
 	local ok, passed, detail = PCall(function()
-		local driving, visible, telemetry, light, night, snapshot = VisualSnapshot()
+		local driving, visible, telemetry, light, night, snapshot, retiring = VisualSnapshot()
 		if phase == "driving" then
 			return night and driving and visible and telemetry ~= nil and telemetry.startCount > 0
 				and telemetry.sawTransparent and telemetry.sawPartial and telemetry.sawStaggered
@@ -147,7 +154,11 @@ local function PollVisualProbe(sessionGeneration, phase, attempt)
 				and math.abs(light.falloff - config.RIDE_LIGHT_FALLOFF) < 0.001
 				and math.abs(light.intensity - config.RIDE_LIGHT_INTENSITY) < 0.001, snapshot
 		elseif phase == "ended" then
-			return night and not driving and not visible and light == nil, snapshot
+			-- 完成数必须超过最终窗口大小，证明行程中驶过的轨道也完成了淡出。
+			return night and not driving and not visible and light == nil and retiring == 0
+				and telemetry ~= nil and telemetry.sawOutPartial and telemetry.finalAlphaZero
+				and telemetry.outCompleted == telemetry.outStarted
+				and telemetry.outCompleted > config.TRACK_LOOKAHEAD + config.TRACK_RETAIN_BEHIND, snapshot
 		end
 		return false, "未知客户端探针阶段：" .. tostring(phase)
 	end)

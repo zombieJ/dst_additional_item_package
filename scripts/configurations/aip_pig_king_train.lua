@@ -57,11 +57,12 @@ return {
 	RIDE_LIGHT_FALLOFF = 0.45,
 	RIDE_LIGHT_INTENSITY = 0.8,
 	RIDE_LIGHT_COLOUR = { 0.72, 0.8, 1 },
-	-- 当前段之外再预铺三段，保证正常镜头里能看到连续路线。
-	TRACK_LOOKAHEAD = 4,
+	-- 当前段之外再预铺五段，让短弯道前方也能看到连续路线。
+	TRACK_LOOKAHEAD = 6,
 	TRACK_RETAIN_BEHIND = 1,
 	TRACK_FADE_DURATION = 0.65,
 	TRACK_FADE_STAGGER = 0.2,
+	TRACK_FADE_OUT_DURATION = 0.45,
 	-- 自动测试使用逐帧乘客诊断，并要求整条实机路线多数贴地。
 	TEST_MAX_RIDE_VERTICAL_ERROR = 0.25,
 	TEST_MIN_GROUND_RATIO = 0.5,

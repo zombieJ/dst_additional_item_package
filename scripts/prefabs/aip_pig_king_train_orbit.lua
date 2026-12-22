@@ -41,16 +41,36 @@ local function StartTrackFade(linker)
 	end)
 end
 
+-- 端点和退场时的本地副本使用同一段动画。
+local function SetPointVisual(inst)
+	inst.AnimState:SetBank("aip_glass_orbit")
+	inst.AnimState:SetBuild("aip_glass_orbit")
+	inst.AnimState:PlayAnimation("loop", true)
+	inst.AnimState:SetOrientation(ANIM_ORIENTATION.OnGround)
+end
+
+-- 网络端点移除时，把同位置的本地画面留到淡出结束。
+local function RetirePointVisual(inst)
+	if TheWorld == nil or not TheWorld:IsValid() then return end
+	local visual = CreateEntity()
+	visual.entity:AddTransform()
+	visual.entity:AddAnimState()
+	visual:AddTag("FX")
+	visual:AddTag("NOCLICK")
+	visual.persists = false
+	SetPointVisual(visual)
+	visual.Transform:SetPosition(inst.Transform:GetWorldPosition())
+	fade.Out(TheWorld, { visual })
+end
+
 -- 观光专用端点复用月亮轨道贴图，不提供安装矿车、拆卸或自动吸附行为。
 local function PointFn()
 	local inst = CreateEntity()
 	inst.entity:AddTransform()
 	inst.entity:AddAnimState()
 	inst.entity:AddNetwork()
-	inst.AnimState:SetBank("aip_glass_orbit")
-	inst.AnimState:SetBuild("aip_glass_orbit")
-	inst.AnimState:PlayAnimation("loop", true)
-	inst.AnimState:SetOrientation(ANIM_ORIENTATION.OnGround)
+	SetPointVisual(inst)
+	if not TheNet:IsDedicated() then inst.OnRemoveEntity = RetirePointVisual end
 	inst:AddTag("NOCLICK")
 	inst:AddTag("aip_train_temporary")
 	inst.persists = false
@@ -74,6 +94,13 @@ local function LinkFn()
 	linker.Unlink = function(self)
 		StopTrackFade(self)
 		return originalUnlink(self)
+	end
+	-- 网络连接可以立即回收，客户端剩余贴图独立完成淡出。
+	linker.OnRemoveEntity = function(self)
+		StopTrackFade(self)
+		local orbits = self.orbits
+		self.orbits = {}
+		fade.Out(TheWorld, orbits, true)
 	end
 	-- 客户端可能先收到唤醒再收到端点字符串，此时等网络数据到齐再绘制。
 	linker.SyncPath = function(self)

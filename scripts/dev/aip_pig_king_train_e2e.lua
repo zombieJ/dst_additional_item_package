@@ -54,7 +54,20 @@ local function TrackEntity(ctx, inst)
 		if inst.components.inventoryitem ~= nil then inst.components.inventoryitem.canbepickedup = false end
 		local stackable = inst.components.stackable
 		if stackable ~= nil then
-			stackable.maxsize = stackable:StackSize()
+			-- 原版网络堆叠上限只能取预设值，测试物品只在服务端限制入堆。
+			local originalIsFull, originalRoomLeft, originalPut = stackable.IsFull, stackable.RoomLeft, stackable.Put
+			stackable.IsFull = function(self)
+				return ctx.incomingFragment == nil or ctx.merge.fragment ~= self.inst or originalIsFull(self)
+			end
+			stackable.RoomLeft = function(self)
+				return ctx.incomingFragment ~= nil and ctx.merge.fragment == self.inst and originalRoomLeft(self) or 0
+			end
+			stackable.Put = function(self, item, ...)
+				if ctx.incomingFragment == item and ctx.merge.fragment == self.inst then
+					return originalPut(self, item, ...)
+				end
+				return item
+			end
 			-- 试跑中拆分测试堆时，新实体继续归本轮所有。
 			local original = stackable.ondestack
 			stackable:SetOnDeStack(function(split, source)
@@ -257,7 +270,6 @@ local function PutTestFragment(ctx, fragment)
 	if current == nil then
 		local slot = PutTestItemInInventory(ctx, fragment, "体验券碎片")
 		ctx.merge.fragment, ctx.fragmentSlot = fragment, slot
-		fragment.components.stackable.maxsize = fragment.components.stackable:StackSize()
 		return 1
 	end
 
@@ -265,9 +277,9 @@ local function PutTestFragment(ctx, fragment)
 		"测试碎片已离开指定物品栏格")
 	local stackable = current.components.stackable
 	local expectedSize = stackable:StackSize() + 1
-	stackable.maxsize = expectedSize
+	ctx.incomingFragment = fragment
 	local ok, err = pcall(inventory.GiveItem, inventory, fragment, ctx.fragmentSlot, ctx.doer:GetPosition())
-	stackable.maxsize = stackable:StackSize()
+	ctx.incomingFragment = nil
 	assert(ok, err)
 	assert(not IsValid(fragment) and stackable:StackSize() == expectedSize, "本轮测试碎片没有合堆")
 	return expectedSize
@@ -291,7 +303,6 @@ local function GrantQuestItem(ctx, questData)
 	local stackable = item.components.stackable
 	if stackable ~= nil then
 		stackable:SetStackSize(questData.count)
-		stackable.maxsize = questData.count
 	end
 	PutTestItemInInventory(ctx, item, questData.prefab)
 	return item

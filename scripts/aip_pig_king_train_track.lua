@@ -868,7 +868,7 @@ local function RetireBefore(run, firstSegment)
 	return retiredPoints, retiredLinks
 end
 
--- 展示乘客身后一段、当前段和后续三段，规划坐标本身仍完整保存在内存中。
+-- 按配置展示乘客附近的轨道窗口，完整路线只保留规划坐标。
 function Track.UpdateWindow(run, pointIndex)
 	local pointTotal = #run.plan.points
 	local firstSegment = math.max(1, pointIndex - config.TRACK_RETAIN_BEHIND)
